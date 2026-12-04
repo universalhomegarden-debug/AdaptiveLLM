@@ -181,3 +181,6 @@ Python 3.12 environment at `.venv`:
   turned into fictional successes.
 - The packaged build is onedir (PyTorch is large); delete `dist\AdaptiveLLM\model`
   to shrink a copy, or keep it for a fully portable folder.
+
+# Download
+Download .zip from the releases section.
