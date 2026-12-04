@@ -1,0 +1,1964 @@
+"""
+AdaptiveLLM - Local AI with Internet Search and Persistent Memory
+
+Launch:
+    .\.venv\Scripts\python.exe chat.py -i -n 300 -t 0.6
+
+Commands:
+    /search <query>       Search the internet
+    /wiki <query>         Search Wikipedia
+    /remember <fact>      Save a memory
+    /memories             Show saved memories
+    /forget <text>        Delete matching memories
+    /teach Q => A         Save a training example
+    /export               Export training examples
+    /history              Show conversation history
+    /clearhistory         Clear conversation history
+    /help                 Show commands
+    /quit                 Exit
+"""
+
+import argparse
+import json
+import re
+import shutil
+import sqlite3
+import textwrap
+import time
+from pathlib import Path
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+try:
+    from ddgs import DDGS
+    DDGS_AVAILABLE = True
+except ImportError:
+    DDGS = None
+    DDGS_AVAILABLE = False
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+DEFAULT_MODEL = "smollm2-360m-instruct"
+
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "adaptive_memory.sqlite3"
+TRAINING_PATH = BASE_DIR / "training_data.jsonl"
+ADAPTER_DIR = BASE_DIR / "lora_adapter"
+
+CONTEXT_LIMIT = 8192      # SmolLM2's max_position_embeddings
+PROMPT_RESERVE = 96       # headroom for chat-template tokens
+
+USER_AGENT = "AdaptiveLLM/1.0 (local assistant)"
+
+SYSTEM_PROMPT = """
+You are AdaptiveLLM, a local AI assistant.
+
+YOUR CAPABILITIES:
+
+- Answer questions using your trained knowledge.
+- Hold conversations.
+- Use saved user memories supplied in the prompt.
+- Use conversation history supplied in the prompt.
+- Search Wikipedia through a Python tool.
+- Search the general web through a Python tool.
+
+IMPORTANT INTERNET SEARCH RULES:
+
+The Python program performs actual internet searches.
+You do not perform searches by yourself.
+
+When retrieved search results are supplied:
+- Use those results to answer the question.
+- Distinguish retrieved information from existing knowledge.
+- Do not invent facts, sources, or URLs.
+- Do not claim to have searched additional websites.
+- Admit when the results do not contain an answer.
+
+When search results are not supplied:
+- Do not pretend that a live search occurred.
+- Do not invent sources or citations.
+- Answer using your existing knowledge.
+- Be honest when information may be outdated.
+
+IMPORTANT BEHAVIOR:
+
+- Answer the actual question.
+- Be direct, clear, and conversational.
+- Avoid unnecessary repetition.
+- Do not invent personal facts.
+- Do not pretend to perform operations.
+- If you do not know something, say so.
+"""
+
+
+# ============================================================
+# TERMINAL OUTPUT AND TEXT WRAPPING
+# ============================================================
+
+def print_bot(message):
+    """
+    Print bot responses wrapped to the current terminal width.
+
+    Automatically detects PowerShell or Windows Terminal width.
+    Preserves paragraph breaks and avoids splitting normal words.
+    """
+
+    terminal_width = shutil.get_terminal_size(
+        fallback=(80, 24)
+    ).columns
+
+    terminal_width = max(30, terminal_width)
+
+    prefix = "bot> "
+    continuation = " " * len(prefix)
+
+    wrapper = textwrap.TextWrapper(
+        width=terminal_width,
+        break_long_words=False,
+        break_on_hyphens=False,
+        replace_whitespace=True,
+        drop_whitespace=True
+    )
+
+    print()
+
+    first_line = True
+
+    for paragraph in str(message).splitlines():
+
+        if not paragraph.strip():
+            print()
+            continue
+
+        if first_line:
+            initial_indent = prefix
+            first_line = False
+        else:
+            initial_indent = continuation
+
+        wrapper.initial_indent = initial_indent
+        wrapper.subsequent_indent = continuation
+
+        lines = wrapper.wrap(paragraph)
+
+        if lines:
+            print("\n".join(lines))
+        else:
+            print(initial_indent)
+
+    print()
+
+
+# ============================================================
+# HTTP / JSON
+# ============================================================
+
+def get_json(url, params=None):
+
+    if params:
+        url += "?" + urlencode(params)
+
+    request = Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json"
+        }
+    )
+
+    with urlopen(request, timeout=20) as response:
+        content = response.read().decode("utf-8")
+
+    return json.loads(content)
+
+
+# ============================================================
+# DATABASE
+# ============================================================
+
+def connect_db():
+
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS memories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fact TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'general',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS training_examples (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            question TEXT NOT NULL,
+            answer TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    conn.commit()
+
+    dedupe_memories(conn)
+
+    return conn
+
+
+def normalize_memory(text):
+
+    cleaned = " ".join(text.strip().split())
+
+    cleaned = re.sub(r"[\"'\u201c\u201d\u2018\u2019]", "", cleaned)
+
+    cleaned = cleaned.strip(" .,!;:")
+
+    return cleaned.casefold()
+
+
+def dedupe_memories(conn):
+
+    rows = conn.execute(
+        """
+        SELECT id, fact
+        FROM memories
+        ORDER BY id DESC
+        """
+    ).fetchall()
+
+    seen = set()
+    removed = 0
+
+    for row in rows:
+
+        key = normalize_memory(row["fact"])
+
+        if not key or key in seen:
+
+            conn.execute(
+                "DELETE FROM memories WHERE id = ?",
+                (row["id"],)
+            )
+
+            removed += 1
+
+        else:
+
+            seen.add(key)
+
+    if removed:
+
+        conn.commit()
+
+    return removed
+
+
+def add_memory(conn, fact, category="general"):
+
+    fact = " ".join(fact.strip().split())
+
+    if not fact:
+        return False
+
+    key = normalize_memory(fact)
+
+    rows = conn.execute(
+        "SELECT id, fact FROM memories"
+    ).fetchall()
+
+    for row in rows:
+
+        if normalize_memory(row["fact"]) == key:
+
+            conn.execute(
+                """
+                UPDATE memories
+                SET fact = ?, category = ?
+                WHERE id = ?
+                """,
+                (fact, category, row["id"])
+            )
+
+            conn.commit()
+
+            return True
+
+    conn.execute(
+        """
+        INSERT INTO memories (fact, category)
+        VALUES (?, ?)
+        """,
+        (fact, category)
+    )
+
+    conn.commit()
+
+    return True
+
+
+def get_memories(conn):
+
+    return conn.execute(
+        """
+        SELECT *
+        FROM memories
+        ORDER BY id DESC
+        """
+    ).fetchall()
+
+
+def delete_memories(conn, search_text):
+
+    cursor = conn.execute(
+        "DELETE FROM memories WHERE fact LIKE ?",
+        (f"%{search_text}%",)
+    )
+
+    conn.commit()
+
+    return cursor.rowcount
+
+
+# ============================================================
+# AUTOMATIC MEMORY CAPTURE
+# ============================================================
+
+def auto_capture_explicit_memory(conn, user_text):
+
+    text = user_text.strip()
+
+    patterns = [
+        (
+            r"^my (?:location|city|town|hometown) is\s+(.+?)\s*[.!?]*$",
+            "location",
+            lambda value: f"User's location is {value}"
+        ),
+        (
+            r"^i live in\s+(.+?)\s*[.!?]*$",
+            "location",
+            lambda value: f"User lives in {value}"
+        ),
+        (
+            r"^i(?:'m| am) (?:located|based) in\s+(.+?)\s*[.!?]*$",
+            "location",
+            lambda value: f"User is based in {value}"
+        ),
+        (
+            r"^i(?:'m| am) from\s+(.+?)\s*[.!?]*$",
+            "location",
+            lambda value: f"User is from {value}"
+        ),
+        (
+            r"^i(?:'m| am) currently (?:in|at)\s+(.+?)\s*[.!?]*$",
+            "location",
+            lambda value: f"User is currently in {value}"
+        ),
+        (
+            r"^my name is\s+(.+?)\s*[.!?]*$",
+            "identity",
+            lambda value: f"User's name is {value}"
+        ),
+        (
+            r"^i am called\s+(.+?)\s*[.!?]*$",
+            "identity",
+            lambda value: f"User's name is {value}"
+        ),
+        (
+            r"^call me\s+(.+?)\s*[.!?]*$",
+            "identity",
+            lambda value: f"User's name is {value}"
+        ),
+        (
+            r"^i like\s+(.+?)\s*[.!?]*$",
+            "preference",
+            lambda value: f"User likes {value}"
+        ),
+        (
+            r"^i prefer\s+(.+?)\s*[.!?]*$",
+            "preference",
+            lambda value: f"User prefers {value}"
+        ),
+        (
+            r"^remember that\s+(.+?)\s*[.!?]*$",
+            "explicit",
+            lambda value: value
+        )
+    ]
+
+    for pattern, category, builder in patterns:
+
+        match = re.match(
+            pattern,
+            text,
+            re.IGNORECASE
+        )
+
+        if match:
+
+            value = match.group(1).strip().rstrip(".!?").strip()
+
+            if not value or len(value) > 80:
+                return None
+
+            fact = builder(value)
+
+            if not fact or len(fact) > 300:
+                return None
+
+            if category == "location":
+
+                # only the current location is remembered
+                conn.execute(
+                    "DELETE FROM memories WHERE category = 'location'"
+                )
+
+                conn.commit()
+
+            add_memory(conn, fact, category)
+
+            return fact
+
+    favorite = re.match(
+        r"^my favorite\s+(.+?)\s+is\s+(.+?)\s*[.!?]*$",
+        text,
+        re.IGNORECASE
+    )
+
+    if favorite:
+
+        fact = (
+            f"User's favorite {favorite.group(1)} "
+            f"is {favorite.group(2)}"
+        )
+
+        add_memory(conn, fact, "preference")
+
+        return fact
+
+    return None
+
+
+def extract_saved_name(conn):
+
+    rows = conn.execute(
+        """
+        SELECT fact
+        FROM memories
+        ORDER BY id DESC
+        """
+    ).fetchall()
+
+    for row in rows:
+
+        match = re.search(
+            r"(?:User's name is|My name is|Name:)\s*(.+)",
+            row["fact"],
+            re.IGNORECASE
+        )
+
+        if match:
+
+            return match.group(1).strip().rstrip(".!?")
+
+    return None
+
+
+def normalize_question(text):
+
+    text = text.lower().strip()
+    text = text.replace("’", "'")
+    text = re.sub(r"[?!.,]+$", "", text)
+    text = re.sub(r"\s+", " ", text)
+
+    return text
+
+
+def answer_from_memory(conn, user_text):
+
+    question = normalize_question(user_text)
+
+    name_questions = {
+        "what is my name",
+        "what's my name",
+        "whats my name",
+        "do you know my name",
+        "do you remember my name",
+        "tell me my name",
+        "who am i",
+        "what should you call me",
+        "what do you call me"
+    }
+
+    if question in name_questions:
+
+        name = extract_saved_name(conn)
+
+        if name:
+            return f"Your name is {name}."
+
+        return "I don't have your name saved yet."
+
+    location_questions = {
+        "where do i live",
+        "where am i from",
+        "where am i located",
+        "where do i stay",
+        "what is my location",
+        "what's my location",
+        "whats my location",
+        "what is my city",
+        "what's my city",
+        "whats my city",
+        "what is my hometown",
+        "what's my hometown"
+    }
+
+    if question in location_questions:
+
+        row = conn.execute(
+            """
+            SELECT fact
+            FROM memories
+            WHERE category = 'location'
+            ORDER BY id DESC
+            LIMIT 1
+            """
+        ).fetchone()
+
+        if row:
+            return row["fact"] + "."
+
+        return "I don't have your location saved yet."
+
+    return None
+
+
+# ============================================================
+# WIKIPEDIA SEARCH
+# ============================================================
+
+def wikipedia_search(query, limit=5):
+    """
+    Search Wikipedia through its public MediaWiki API.
+    No API key required.
+    """
+
+    data = get_json(
+        "https://en.wikipedia.org/w/api.php",
+        {
+            "action": "query",
+            "list": "search",
+            "srsearch": query,
+            "srlimit": limit,
+            "format": "json"
+        }
+    )
+
+    results = []
+
+    pages = data.get(
+        "query", {}
+    ).get(
+        "search", []
+    )
+
+    for page in pages:
+
+        title = page.get("title", "Untitled")
+
+        results.append({
+            "title": title,
+            "snippet": re.sub(
+                r"<[^>]+>",
+                "",
+                page.get("snippet", "")
+            ),
+            "description": "",
+            "url": (
+                "https://en.wikipedia.org/wiki/"
+                + quote(title.replace(" ", "_"), safe="():")
+            )
+        })
+
+    return results
+
+
+def wikipedia_summary(title):
+    """
+    Retrieve the introductory text of a Wikipedia article.
+    """
+
+    data = get_json(
+        "https://en.wikipedia.org/w/api.php",
+        {
+            "action": "query",
+            "prop": "extracts",
+            "exintro": "1",
+            "explaintext": "1",
+            "exchars": "3500",
+            "redirects": "1",
+            "titles": title,
+            "format": "json"
+        }
+    )
+
+    pages = data.get(
+        "query", {}
+    ).get(
+        "pages", {}
+    )
+
+    for page in pages.values():
+
+        return {
+            "title": page.get("title", title),
+            "extract": page.get("extract", ""),
+            "url": (
+                "https://en.wikipedia.org/wiki/"
+                + quote(
+                    page.get("title", title).replace(" ", "_"),
+                    safe="():"
+                )
+            )
+        }
+
+    return None
+
+
+# ============================================================
+# GENERAL INTERNET SEARCH
+# ============================================================
+
+def web_search(query, limit=5):
+    """
+    General web search through DDGS.
+
+    Requires:
+        python -m pip install ddgs
+    """
+
+    if not DDGS_AVAILABLE:
+
+        raise RuntimeError(
+            "The ddgs package is not installed.\n"
+            "Install it using:\n"
+            r".\.venv\Scripts\python.exe -m pip install --upgrade ddgs"
+        )
+
+    results = DDGS(timeout=15).text(
+        query,
+        region="us-en",
+        safesearch="moderate",
+        max_results=limit,
+        backend="auto"
+    )
+
+    output = []
+
+    for item in results:
+
+        output.append({
+            "title": item.get("title", "Untitled"),
+            "snippet": item.get("body", ""),
+            "url": item.get("href", "")
+        })
+
+    return output
+
+
+# ============================================================
+# SEARCH REQUEST DETECTION
+# ============================================================
+
+def parse_search_request(text):
+
+    text = text.strip()
+
+    patterns = [
+        (
+            r"^/wiki\s+(.+)$",
+            "wiki"
+        ),
+        (
+            r"^/search\s+(.+)$",
+            "web"
+        ),
+        (
+            r"^(?:please\s+)?(?:search|look up|find)"
+            r"\s+(?:on\s+)?wikipedia"
+            r"(?:\s+for)?\s+(.+)$",
+            "wiki"
+        ),
+        (
+            r"^(?:please\s+)?(?:search|look up)"
+            r"\s+(?:the\s+)?(?:web|internet|online)"
+            r"(?:\s+for)?\s+(.+)$",
+            "web"
+        ),
+        (
+            r"^(?:please\s+)?search\s+for\s+(.+)$",
+            "web"
+        )
+    ]
+
+    for pattern, kind in patterns:
+
+        match = re.match(
+            pattern,
+            text,
+            re.IGNORECASE
+        )
+
+        if match:
+
+            return kind, match.group(1).strip()
+
+    return None
+
+
+# ============================================================
+# CAPABILITY ANSWERS
+# ============================================================
+
+def answer_about_capabilities(user_text):
+
+    question = normalize_question(user_text)
+
+    search_questions = {
+        "can you search",
+        "can you search online",
+        "can you search the internet",
+        "can you browse",
+        "can you browse the internet",
+        "do you have internet access",
+        "do you have internet",
+        "are you able to search",
+        "can you use google",
+        "can you access wikipedia",
+        "can you search wikipedia"
+    }
+
+    if question in search_questions:
+
+        return (
+            "Yes. I can attempt live Wikipedia searches "
+            "and general internet searches through Python. "
+            "Actual availability depends on your internet "
+            "connection and the search provider."
+        )
+
+    capability_questions = {
+        "what can you do",
+        "what can you help with",
+        "what areas can you help with",
+        "what are your capabilities",
+        "what are you capable of"
+    }
+
+    if question in capability_questions:
+
+        general_search = (
+            "general web search"
+            if DDGS_AVAILABLE
+            else "Wikipedia search; general web search is not installed"
+        )
+
+        return (
+            "I can answer general knowledge questions, explain "
+            "subjects, write, brainstorm, help with programming, "
+            "and use saved local memories. I can also attempt "
+            "live Wikipedia searches and "
+            + general_search
+            + ". I cannot independently operate your Windows "
+            "desktop or access arbitrary local files."
+        )
+
+    return None
+
+
+# ============================================================
+# MODEL LOADING
+# ============================================================
+
+def load_model(model_name):
+
+    print(f"Loading model: {model_name}")
+    print("The first run may download model files.")
+
+    started = time.time()
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_name
+    )
+
+    model = AutoModelForCausalLM.from_pretrained(
+        model_name,
+        dtype=torch.float32
+    )
+
+    adapter_config = ADAPTER_DIR / "adapter_config.json"
+
+    if adapter_config.exists():
+
+        try:
+            from peft import PeftModel
+
+        except ImportError as exc:
+
+            raise RuntimeError(
+                "A LoRA adapter exists, but PEFT is not installed.\n"
+                r"Run: .\.venv\Scripts\python.exe -m pip install peft"
+            ) from exc
+
+        model = PeftModel.from_pretrained(
+            model,
+            str(ADAPTER_DIR)
+        )
+
+        print(f"Loaded LoRA adapter: {ADAPTER_DIR}")
+
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    model.eval()
+
+    params = sum(
+        parameter.numel()
+        for parameter in model.parameters()
+    ) / 1_000_000
+
+    print(
+        f"Ready in {time.time() - started:.1f}s | "
+        f"{params:.0f}M parameters\n"
+    )
+
+    return tokenizer, model
+
+
+# ============================================================
+# PROMPT BUILDING
+# ============================================================
+
+def prompt_token_count(tokenizer, messages):
+
+    text = tokenizer.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=True
+    )
+
+    return len(tokenizer(text, add_special_tokens=False)["input_ids"])
+
+
+def truncate_tokens(tokenizer, text, max_tokens):
+
+    ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+
+    if len(ids) <= max_tokens:
+        return text
+
+    return tokenizer.decode(
+        ids[:max_tokens],
+        skip_special_tokens=True
+    )
+
+
+def build_prompt_messages(
+    conn,
+    user_text,
+    tokenizer,
+    max_new_tokens=300,
+    extra_context=None,
+    history_limit=10
+):
+
+    budget = max(
+        512,
+        CONTEXT_LIMIT - max_new_tokens - PROMPT_RESERVE
+    )
+
+    memories = get_memories(conn)[:25]
+
+    memory_text = "\n".join(
+        f"- {row['fact']}"
+        for row in memories
+    ) or "- No saved facts."
+
+    memory_text = truncate_tokens(
+        tokenizer,
+        memory_text,
+        max(64, budget // 4)
+    )
+
+    if extra_context:
+
+        extra_context = truncate_tokens(
+            tokenizer,
+            extra_context,
+            max(128, budget // 2)
+        )
+
+    def system_text(context):
+
+        text = (
+            SYSTEM_PROMPT
+            + "\n\nSAVED USER MEMORIES:\n"
+            + memory_text
+        )
+
+        if context:
+
+            text += (
+                "\n\nLIVE SEARCH RESULTS RETRIEVED BY PYTHON:\n"
+                + context
+                + "\n\nUse these results to answer the current "
+                "question. Do not invent additional sources."
+            )
+
+        return text
+
+    messages = [
+        {
+            "role": "system",
+            "content": system_text(extra_context)
+        }
+    ]
+
+    def total(candidate):
+
+        return prompt_token_count(tokenizer, candidate)
+
+    # shrink search results until the system prompt leaves room for the question
+    while (
+        extra_context
+        and total(messages + [{"role": "user", "content": user_text}]) > budget
+    ):
+
+        extra_context = extra_context[: int(len(extra_context) * 0.7)]
+
+        messages[0]["content"] = system_text(extra_context)
+
+    # last resort: trim the question itself
+    if total(messages + [{"role": "user", "content": user_text}]) > budget:
+
+        room = budget - total(messages) - 32
+
+        user_text = truncate_tokens(tokenizer, user_text, max(32, room))
+
+    # add recent conversation newest-first until the budget is full
+    recent = conn.execute(
+        """
+        SELECT role, content
+        FROM messages
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (history_limit,)
+    ).fetchall()
+
+    kept = []
+
+    for row in recent:
+
+        if row["role"] not in ("user", "assistant"):
+            continue
+
+        candidate = [{"role": row["role"], "content": row["content"]}] + kept
+
+        if total(messages + candidate + [{"role": "user", "content": user_text}]) <= budget:
+            kept = candidate
+
+        else:
+            break
+
+    messages += kept
+
+    messages.append({
+        "role": "user",
+        "content": user_text
+    })
+
+    return messages
+
+
+# ============================================================
+# TEXT GENERATION
+# ============================================================
+
+def generate_answer(
+    conn,
+    tokenizer,
+    model,
+    user_text,
+    max_new_tokens=300,
+    temperature=0.6,
+    extra_context=None,
+    search_performed=False
+):
+
+    messages = build_prompt_messages(
+        conn,
+        user_text,
+        tokenizer,
+        max_new_tokens,
+        extra_context=extra_context
+    )
+
+    prompt = tokenizer.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=True
+    )
+
+    inputs = tokenizer(
+        prompt,
+        return_tensors="pt"
+    )
+
+    device = next(model.parameters()).device
+
+    inputs = {
+        key: value.to(device)
+        for key, value in inputs.items()
+    }
+
+    options = {
+        "max_new_tokens": max_new_tokens,
+        "pad_token_id": tokenizer.pad_token_id,
+        "eos_token_id": tokenizer.eos_token_id,
+        "do_sample": temperature > 0,
+        "repetition_penalty": 1.12,
+        "no_repeat_ngram_size": 3
+    }
+
+    if temperature > 0:
+
+        options["temperature"] = max(
+            0.05,
+            temperature
+        )
+
+        options["top_p"] = 0.9
+
+    with torch.inference_mode():
+
+        output = model.generate(
+            **inputs,
+            **options
+        )
+
+    input_length = inputs["input_ids"].shape[1]
+
+    new_tokens = output[0][input_length:]
+
+    answer = tokenizer.decode(
+        new_tokens,
+        skip_special_tokens=True
+    ).strip()
+
+    answer = apply_response_guards(
+        answer,
+        search_performed=search_performed
+    )
+
+    return answer or "I couldn't generate a response."
+
+
+# ============================================================
+# SEARCH RESULT FORMATTING
+# ============================================================
+
+def format_search_context(results, source_name):
+
+    if not results:
+        return f"{source_name} returned no results."
+
+    lines = [
+        f"Search provider: {source_name}",
+        f"Number of results: {len(results)}"
+    ]
+
+    for index, result in enumerate(results, 1):
+
+        lines.append(
+            f"\nRESULT {index}: {result['title']}"
+        )
+
+        if result.get("description"):
+            lines.append(
+                "Description: " + result["description"]
+            )
+
+        if result.get("snippet"):
+            lines.append(
+                "Information: " + result["snippet"]
+            )
+
+        if result.get("url"):
+            lines.append(
+                "URL: " + result["url"]
+            )
+
+    return "\n".join(lines)
+
+
+def format_source_footer(results):
+
+    if not results:
+        return ""
+
+    lines = ["\n\nSources:"]
+
+    seen = set()
+    number = 1
+
+    for result in results:
+
+        url = result.get("url", "").strip()
+
+        if not url or url in seen:
+            continue
+
+        seen.add(url)
+
+        lines.append(
+            f"{number}. {result.get('title', 'Source')}: {url}"
+        )
+
+        number += 1
+
+    return "\n".join(lines)
+
+
+# ============================================================
+# SEARCH EXECUTION
+# ============================================================
+
+def perform_search(kind, query):
+
+    if not query.strip():
+        raise ValueError("Please provide a search query.")
+
+    if kind == "wiki":
+
+        print(
+            f"\nSearching Wikipedia for: {query}"
+        )
+
+        results = wikipedia_search(
+            query,
+            limit=5
+        )
+
+        if results:
+
+            try:
+
+                summary = wikipedia_summary(
+                    results[0]["title"]
+                )
+
+                if summary and summary.get("extract"):
+
+                    results[0]["snippet"] = (
+                        summary["extract"][:3500]
+                    )
+
+                    results[0]["url"] = summary["url"]
+
+            except Exception as exc:
+
+                print(
+                    "Article summary unavailable: "
+                    f"{type(exc).__name__}"
+                )
+
+        return results, "Wikipedia"
+
+    if kind == "web":
+
+        print(
+            f"\nSearching the internet for: {query}"
+        )
+
+        results = web_search(
+            query,
+            limit=5
+        )
+
+        return results, "General web search"
+
+    raise ValueError("Unknown search type.")
+
+
+# ============================================================
+# CONVERSATION HISTORY AND TRAINING DATA
+# ============================================================
+
+def save_message(conn, role, content):
+
+    conn.execute(
+        """
+        INSERT INTO messages (role, content)
+        VALUES (?, ?)
+        """,
+        (role, content)
+    )
+
+    conn.commit()
+
+
+def save_training_example(conn, question, answer):
+
+    if not question.strip() or not answer.strip():
+        return False
+
+    conn.execute(
+        """
+        INSERT INTO training_examples (question, answer)
+        VALUES (?, ?)
+        """,
+        (question.strip(), answer.strip())
+    )
+
+    conn.commit()
+
+    return True
+
+
+def export_training_data(conn):
+
+    rows = conn.execute(
+        """
+        SELECT question, answer
+        FROM training_examples
+        ORDER BY id
+        """
+    ).fetchall()
+
+    with TRAINING_PATH.open(
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        for row in rows:
+
+            record = {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": row["question"]
+                    },
+                    {
+                        "role": "assistant",
+                        "content": row["answer"]
+                    }
+                ]
+            }
+
+            file.write(
+                json.dumps(
+                    record,
+                    ensure_ascii=False
+                ) + "\n"
+            )
+
+    return len(rows)
+
+
+# ============================================================
+# COMMAND HELP
+# ============================================================
+
+def show_help():
+
+    print("""
+ADAPTIVELLM COMMANDS
+
+INTERNET SEARCH:
+
+/search <query>       Search the general internet
+/wiki <query>         Search Wikipedia
+
+MEMORY:
+
+/remember <fact>      Save a fact
+/memories             List saved memories
+/forget <text>        Delete matching facts
+
+TRAINING:
+
+/teach Q => A         Save a training example
+/export               Export examples to JSONL
+
+CONVERSATION:
+
+/history              Show recent conversation
+/clearhistory         Clear conversation history
+/help                 Display this help
+/quit                 Exit
+
+NATURAL LANGUAGE ALSO WORKS:
+
+Search Wikipedia for Albert Einstein
+Search the web for artificial intelligence
+Look up the history of the internet
+""")
+
+
+# ============================================================
+# COMMAND HANDLER
+# ============================================================
+
+def handle_command(conn, text):
+
+    parts = text.strip().split(
+        maxsplit=1
+    )
+
+    command = parts[0].lower()
+
+    argument = (
+        parts[1].strip()
+        if len(parts) > 1
+        else ""
+    )
+
+    if command in ("/quit", "/exit"):
+        return "quit"
+
+    if command == "/help":
+
+        show_help()
+        return "handled"
+
+    if command == "/remember":
+
+        if not argument:
+
+            print("Usage: /remember <fact>")
+            return "handled"
+
+        captured = auto_capture_explicit_memory(
+            conn,
+            argument
+        )
+
+        if captured:
+
+            print(f"Saved: {captured}")
+
+        else:
+
+            add_memory(
+                conn,
+                argument,
+                "explicit"
+            )
+
+            print(f"Saved: {argument}")
+
+        return "handled"
+
+    if command == "/memories":
+
+        rows = get_memories(conn)
+
+        if not rows:
+            print("No saved memories.")
+
+        for row in rows:
+
+            print(
+                f"[{row['category']}] {row['fact']}"
+            )
+
+        return "handled"
+
+    if command == "/forget":
+
+        if not argument:
+
+            print("Usage: /forget <text>")
+            return "handled"
+
+        count = delete_memories(
+            conn,
+            argument
+        )
+
+        print(
+            f"Deleted {count} memory item(s)."
+        )
+
+        return "handled"
+
+    if command == "/teach":
+
+        if "=>" not in argument:
+
+            print(
+                "Usage: /teach <question> => <answer>"
+            )
+
+            return "handled"
+
+        question, answer = argument.split(
+            "=>",
+            1
+        )
+
+        if save_training_example(
+            conn,
+            question,
+            answer
+        ):
+
+            print(
+                "Training example saved. "
+                "Model weights have not changed yet."
+            )
+
+        else:
+
+            print(
+                "A question and answer are both required."
+            )
+
+        return "handled"
+
+    if command == "/export":
+
+        count = export_training_data(conn)
+
+        print(
+            f"Exported {count} examples to:\n"
+            f"{TRAINING_PATH}"
+        )
+
+        return "handled"
+
+    if command == "/history":
+
+        rows = conn.execute(
+            """
+            SELECT role, content
+            FROM messages
+            ORDER BY id DESC
+            LIMIT 20
+            """
+        ).fetchall()
+
+        for row in reversed(rows):
+
+            print(
+                f"\n[{row['role']}] {row['content']}"
+            )
+
+        return "handled"
+
+    if command in ("/clearhistory", "/reset", "/clear"):
+
+        clear_conversation(conn)
+
+        print(
+            "Conversation history cleared. "
+            "Saved memories were preserved."
+        )
+
+        return "handled"
+
+    print("Unknown command. Type /help.")
+
+    return "handled"
+
+
+# ============================================================
+# RESPONSE GUARDS (enforced in Python, not the prompt)
+# ============================================================
+
+SEARCH_CLAIM_PATTERNS = [
+    r"\bi (?:just )?searched (?:the )?(?:web|internet|online)\b",
+    r"\bi (?:just )?looked (?:it|that|this) up (?:online|on the web)\b",
+    r"\bi (?:ran|performed|did) a (?:web |internet )?search\b",
+    r"\bmy (?:web |internet )?search (?:results|returned|found)\b",
+    r"\bthe search results\b",
+    r"\baccording to (?:my|the) search\b",
+    r"\baccording to wikipedia\b",
+    r"\bi found (?:online|on the web|on the internet)\b",
+    r"\bi(?:'ll| will) (?:search|look that up)\b",
+    r"\blet me (?:search|look that up)\b",
+    r"\bi have (?:live )?(?:internet|web) access\b",
+    r"\bi(?:'ve| have) searched\b",
+    r"\bi (?:checked|looked at) wikipedia\b",
+]
+
+PERSONA_PATTERNS = [
+    r"\bcustomer (?:service|support)\b",
+    r"\bsupport (?:agent|team|desk|representative)\b",
+    r"\b(?:our|my) (?:support )?(?:team|company|department)\b",
+    r"\bwe (?:apologize|apologise)\b",
+    r"\bwe(?:'re| are) experiencing (?:high|unusually high) (?:call )?volume\b",
+    r"\byour (?:order|ticket|case|complaint|refund)\b",
+    r"\b(?:ticket|case|reference|order) (?:number|id)\b",
+    r"\b(?:i've|i have) (?:escalated|forwarded|opened a (?:ticket|case))\b",
+    r"\bescalat(?:e|ed|ing) (?:this|it|your)\b",
+    r"\b(?:business|working) days\b",
+    r"\bthank you for (?:contacting|reaching out to)\b",
+    r"\baccount (?:manager|number)\b",
+    r"\b(?:our|the) (?:service|support) hours\b",
+    r"\bplease (?:hold|allow \d+ ?(?:to|-)? ?\d+)\b",
+]
+
+SEARCH_DENIAL = (
+    "No web search ran for that reply, so I can't be quoting results. "
+    "Use '/search <query>' or 'search the web for ...' and Python will "
+    "run a real one."
+)
+
+PERSONA_DENIAL = (
+    "I'm a local assistant running on this PC - there is no support desk, "
+    "order system, or ticket queue behind me. Ask me something I can "
+    "actually answer."
+)
+
+RESET_PATTERNS = [
+    r"^(?:bot[,\s]*)?reset(?:"
+    r"\s+(?:yourself|the\s+(?:conversation|chat|history)"
+    r"|conversation|chat|history))?[\s.!?]*$",
+    r"^(?:please\s+)?(?:reset|clear)\s+(?:the\s+)?"
+    r"(?:conversation|chat|history)[\s.!?]*$",
+    r"^(?:start|begin)\s+over[\s.!?]*$",
+    r"^(?:forget|clear)\s+(?:our\s+)?"
+    r"(?:conversation|chat\s+history)[\s.!?]*$",
+]
+
+SUPPORT_PATTERNS = [
+    r"^(?:can|could|may)\s+i\s+(?:speak|talk)\s+(?:to|with)\s+"
+    r"(?:a\s+)?(?:human|person|agent|representative|support)\b",
+    r"^(?:i\s+need|i\s+want)\s+(?:a\s+)?"
+    r"(?:human|real\s+person|customer\s+support|support\s+agent)\b",
+    r"^(?:open|create|start)\s+(?:a\s+)?"
+    r"(?:ticket|case|support\s+request)\b",
+    r"^(?:transfer|connect)\s+me\s+(?:to|with)\b",
+]
+
+
+def split_sentences(text):
+
+    parts = re.split(r"(?<=[.!?])\s+|\n+", text)
+
+    return [part.strip() for part in parts if part.strip()]
+
+
+def drop_sentences(text, patterns):
+
+    kept = []
+    dropped = 0
+
+    for sentence in split_sentences(text):
+
+        if any(
+            re.search(pattern, sentence, re.IGNORECASE)
+            for pattern in patterns
+        ):
+
+            dropped += 1
+            continue
+
+        kept.append(sentence)
+
+    return " ".join(kept).strip(), dropped
+
+
+def apply_response_guards(answer, search_performed=False):
+
+    notes = []
+
+    if not search_performed:
+
+        answer, dropped = drop_sentences(
+            answer,
+            SEARCH_CLAIM_PATTERNS
+        )
+
+        if dropped:
+            notes.append("(No web search was run for that reply.)")
+
+    answer, dropped = drop_sentences(
+        answer,
+        PERSONA_PATTERNS
+    )
+
+    if dropped:
+
+        if len(answer.split()) < 5:
+            return PERSONA_DENIAL
+
+        notes.append(
+            "(There is no support team, order system, or ticket queue here.)"
+        )
+
+    if not answer:
+
+        if not search_performed:
+            return SEARCH_DENIAL
+
+        return "I couldn't produce a usable answer."
+
+    if notes:
+        answer = answer + "\n" + " ".join(notes)
+
+    return answer
+
+
+def is_reset_request(text):
+
+    return any(
+        re.match(pattern, text.strip(), re.IGNORECASE)
+        for pattern in RESET_PATTERNS
+    )
+
+
+def support_redirect(text):
+
+    if any(
+        re.match(pattern, text.strip(), re.IGNORECASE)
+        for pattern in SUPPORT_PATTERNS
+    ):
+
+        return (
+            "There's no support desk here - I'm a local model running on "
+            "this PC. I can answer questions, search Wikipedia or the web, "
+            "and remember facts you save."
+        )
+
+    return None
+
+
+def clear_conversation(conn):
+
+    conn.execute("DELETE FROM messages")
+
+    conn.commit()
+
+
+# ============================================================
+# MAIN CHAT LOOP
+# ============================================================
+
+def interactive_chat(
+    conn,
+    tokenizer,
+    model,
+    max_new_tokens=300,
+    temperature=0.6
+):
+
+    print("\nAdaptiveLLM ready.")
+    print("Persistent SQLite memory: ENABLED")
+    print("Wikipedia search: ENABLED")
+
+    print(
+        "General internet search: "
+        + ("ENABLED" if DDGS_AVAILABLE else "NOT INSTALLED")
+    )
+
+    print("\nType /help for commands.\n")
+
+    while True:
+
+        try:
+
+            user_text = input("you> ").strip()
+
+        except (EOFError, KeyboardInterrupt):
+
+            print("\nExiting AdaptiveLLM.")
+            break
+
+        if not user_text:
+            continue
+
+        # ----------------------------------------------------
+        # NATURAL-LANGUAGE RESET
+        # ----------------------------------------------------
+
+        if is_reset_request(user_text):
+
+            clear_conversation(conn)
+
+            print_bot(
+                "Conversation history cleared. "
+                "Saved memories were kept."
+            )
+
+            continue
+
+        redirect = support_redirect(user_text)
+
+        if redirect:
+
+            save_message(conn, "user", user_text)
+            save_message(conn, "assistant", redirect)
+
+            print_bot(redirect)
+
+            continue
+
+        # ----------------------------------------------------
+        # REAL INTERNET SEARCH
+        # ----------------------------------------------------
+
+        search_request = parse_search_request(
+            user_text
+        )
+
+        if search_request:
+
+            kind, query = search_request
+
+            try:
+
+                results, provider = perform_search(
+                    kind,
+                    query
+                )
+
+                if not results:
+
+                    reply = (
+                        f"{provider} search completed, "
+                        "but no results were returned."
+                    )
+
+                    save_message(conn, "user", user_text)
+                    save_message(conn, "assistant", reply)
+
+                    print_bot(reply)
+
+                    continue
+
+                print(
+                    f"Search successful: {len(results)} result(s)."
+                )
+
+                search_context = format_search_context(
+                    results,
+                    provider
+                )
+
+                answer = generate_answer(
+                    conn,
+                    tokenizer,
+                    model,
+                    user_text,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    extra_context=search_context,
+                    search_performed=True
+                )
+
+                source_footer = format_source_footer(
+                    results
+                )
+
+                reply = answer + source_footer
+
+            except Exception as exc:
+
+                reply = (
+                    "The live search could not be completed.\n"
+                    f"Details: {type(exc).__name__}: {exc}"
+                )
+
+            save_message(conn, "user", user_text)
+            save_message(conn, "assistant", reply)
+
+            print_bot(reply)
+
+            continue
+
+        # ----------------------------------------------------
+        # SLASH COMMANDS
+        # ----------------------------------------------------
+
+        if user_text.startswith("/"):
+
+            result = handle_command(
+                conn,
+                user_text
+            )
+
+            if result == "quit":
+                break
+
+            continue
+
+        # ----------------------------------------------------
+        # AUTOMATIC MEMORY CAPTURE
+        # ----------------------------------------------------
+
+        captured = auto_capture_explicit_memory(
+            conn,
+            user_text
+        )
+
+        if captured:
+
+            reply = f"I've saved that: {captured}."
+
+            save_message(conn, "user", user_text)
+            save_message(conn, "assistant", reply)
+
+            print_bot(reply)
+
+            continue
+
+        # ----------------------------------------------------
+        # DIRECT MEMORY ANSWERS
+        # ----------------------------------------------------
+
+        memory_answer = answer_from_memory(
+            conn,
+            user_text
+        )
+
+        if memory_answer is not None:
+
+            save_message(conn, "user", user_text)
+            save_message(conn, "assistant", memory_answer)
+
+            print_bot(memory_answer)
+
+            continue
+
+        # ----------------------------------------------------
+        # CAPABILITY QUESTIONS
+        # ----------------------------------------------------
+
+        capability_answer = answer_about_capabilities(
+            user_text
+        )
+
+        if capability_answer is not None:
+
+            save_message(conn, "user", user_text)
+            save_message(conn, "assistant", capability_answer)
+
+            print_bot(capability_answer)
+
+            continue
+
+        # ----------------------------------------------------
+        # NORMAL MODEL GENERATION
+        # ----------------------------------------------------
+
+        try:
+
+            answer = generate_answer(
+                conn,
+                tokenizer,
+                model,
+                user_text,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature
+            )
+
+        except Exception as exc:
+
+            print_bot(
+                f"Generation error: {type(exc).__name__}: {exc}"
+            )
+
+            continue
+
+        save_message(conn, "user", user_text)
+        save_message(conn, "assistant", answer)
+
+        print_bot(answer)
+
+
+# ============================================================
+# PROGRAM ENTRY POINT
+# ============================================================
+
+def main():
+
+    parser = argparse.ArgumentParser(
+        description="AdaptiveLLM local assistant with internet search"
+    )
+
+    parser.add_argument(
+        "-m",
+        "--model",
+        default=DEFAULT_MODEL
+    )
+
+    parser.add_argument(
+        "-i",
+        "--interactive",
+        action="store_true"
+    )
+
+    parser.add_argument(
+        "-n",
+        "--max-new-tokens",
+        type=int,
+        default=300
+    )
+
+    parser.add_argument(
+        "-t",
+        "--temperature",
+        type=float,
+        default=0.6
+    )
+
+    args = parser.parse_args()
+
+    if args.max_new_tokens < 1:
+        parser.error("-n must be at least 1")
+
+    if args.temperature < 0:
+        parser.error("-t cannot be negative")
+
+    conn = connect_db()
+
+    try:
+
+        tokenizer, model = load_model(
+            args.model
+        )
+
+        interactive_chat(
+            conn,
+            tokenizer,
+            model,
+            max_new_tokens=args.max_new_tokens,
+            temperature=args.temperature
+        )
+
+    finally:
+
+        conn.close()
+
+
+if __name__ == "__main__":
+    main()

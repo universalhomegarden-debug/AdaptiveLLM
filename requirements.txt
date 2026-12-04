@@ -1,0 +1,13 @@
+torch==2.15.0
+transformers==5.25.1
+peft==0.22.0
+accelerate==1.16.0
+ddgs==9.16.1
+numpy==2.5.5
+safetensors==0.8.0
+huggingface_hub==2.5.0
+psutil==7.2.2
+
+# development and packaging
+pytest==9.2.0
+pyinstaller==6.22.3

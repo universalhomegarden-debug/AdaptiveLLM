@@ -1,0 +1,25 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Local data
+*.sqlite3
+*.sqlite3-journal
+training_data.jsonl
+lora_adapter/
+checkpoints/
+
+# Model weights (re-downloadable)
+smollm2-360m-instruct/
+*.safetensors
+*.pt
+
+# Build output
+build/
+dist/
+*.log
+
+# Local backups (contain database copies)
+backups/
+
